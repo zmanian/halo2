@@ -906,6 +906,7 @@ dependencies = [
  "tabbycat",
  "tempfile",
  "tracing",
+ "zcash-pasta-accel",
 ]
 
 [[package]]
@@ -2295,6 +2296,14 @@ dependencies = [
  "dlib",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "zcash-pasta-accel"
+version = "0.1.0"
+dependencies = [
+ "pasta_curves",
+ "thiserror",
 ]
 
 [[package]]

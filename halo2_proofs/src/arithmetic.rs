@@ -140,7 +140,46 @@ pub fn small_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::C
 /// This function will panic if coeffs and bases have a different length.
 ///
 /// This will use multithreading if beneficial.
+#[cfg(not(feature = "pasta-accel"))]
 pub fn best_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Curve {
+    cpu_best_multiexp(coeffs, bases)
+}
+
+/// Performs a multi-exponentiation operation.
+///
+/// This function will panic if coeffs and bases have a different length.
+///
+/// This will use multithreading if beneficial.
+#[cfg(feature = "pasta-accel")]
+pub fn best_multiexp<C>(coeffs: &[C::Scalar], bases: &[C]) -> C::Curve
+where
+    C: CurveAffine + Copy + 'static,
+    C::Curve: Clone + 'static,
+    C::Scalar: Copy + 'static,
+{
+    assert_eq!(coeffs.len(), bases.len());
+
+    if coeffs.len() >= zcash_pasta_accel::min_msm_size() {
+        zcash_pasta_accel::record_msm_candidate(coeffs.len());
+        let coeffs = coeffs.to_vec();
+        let bases = bases.to_vec();
+
+        if let Ok(Some(result)) =
+            zcash_pasta_accel::try_msm::<C>(&coeffs, &bases, zcash_pasta_accel::Backend::Auto)
+        {
+            zcash_pasta_accel::record_msm_success();
+            return result;
+        }
+
+        zcash_pasta_accel::record_msm_fallback();
+        return cpu_best_multiexp(&coeffs, &bases);
+    }
+
+    cpu_best_multiexp(coeffs, bases)
+}
+
+/// Pure CPU implementation of [`best_multiexp`].
+pub fn cpu_best_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Curve {
     assert_eq!(coeffs.len(), bases.len());
 
     let c = if bases.len() < 4 {
@@ -190,6 +229,11 @@ pub fn best_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Cu
 ///
 /// This will use multithreading if beneficial.
 pub fn best_fft<Scalar: Field, G: FftGroup<Scalar>>(a: &mut [G], omega: Scalar, log_n: u32) {
+    cpu_best_fft(a, omega, log_n)
+}
+
+/// Pure CPU implementation of [`best_fft`].
+pub fn cpu_best_fft<Scalar: Field, G: FftGroup<Scalar>>(a: &mut [G], omega: Scalar, log_n: u32) {
     fn bitreverse(mut n: usize, l: usize) -> usize {
         let mut r = 0;
         for _ in 0..l {
@@ -437,6 +481,9 @@ use rand_core::OsRng;
 #[cfg(test)]
 use crate::pasta::{Eq, EqAffine, Fp};
 
+#[cfg(all(test, feature = "pasta-accel"))]
+use crate::pasta::{Ep, EpAffine, Fq};
+
 #[test]
 fn test_multiexp() {
     let rng = OsRng;
@@ -455,6 +502,102 @@ fn test_multiexp() {
         .fold(Eq::identity(), |acc, val| acc + val);
 
     assert_eq!(expected, actual);
+}
+
+#[cfg(feature = "pasta-accel")]
+#[test]
+fn test_pasta_accel_multiexp_matches_cpu() {
+    let rng = OsRng;
+    let k = 7;
+
+    let vesta_coeffs = (0..(1 << k)).map(|_| Fp::random(rng)).collect::<Vec<_>>();
+    let vesta_bases = (0..(1 << k))
+        .map(|_| EqAffine::from(Eq::random(rng)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        best_multiexp(&vesta_coeffs, &vesta_bases),
+        cpu_best_multiexp(&vesta_coeffs, &vesta_bases)
+    );
+
+    let pallas_coeffs = (0..(1 << k)).map(|_| Fq::random(rng)).collect::<Vec<_>>();
+    let pallas_bases = (0..(1 << k))
+        .map(|_| EpAffine::from(Ep::random(rng)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        best_multiexp(&pallas_coeffs, &pallas_bases),
+        cpu_best_multiexp(&pallas_coeffs, &pallas_bases)
+    );
+
+    zcash_pasta_accel::with_dispatch_config(
+        zcash_pasta_accel::DispatchConfig {
+            backend: zcash_pasta_accel::Backend::Cuda,
+            min_msm_size: 1,
+        },
+        || {
+            assert_eq!(
+                best_multiexp(&vesta_coeffs, &vesta_bases),
+                cpu_best_multiexp(&vesta_coeffs, &vesta_bases)
+            );
+            assert_eq!(
+                best_multiexp(&pallas_coeffs, &pallas_bases),
+                cpu_best_multiexp(&pallas_coeffs, &pallas_bases)
+            );
+        },
+    );
+}
+
+#[cfg(feature = "pasta-accel")]
+#[test]
+fn test_pasta_accel_records_dispatch_stats() {
+    let rng = OsRng;
+    let k = 3;
+
+    let coeffs = (0..(1 << k)).map(|_| Fp::random(rng)).collect::<Vec<_>>();
+    let bases = (0..(1 << k))
+        .map(|_| EqAffine::from(Eq::random(rng)))
+        .collect::<Vec<_>>();
+
+    zcash_pasta_accel::reset_dispatch_stats();
+    zcash_pasta_accel::with_dispatch_config(
+        zcash_pasta_accel::DispatchConfig {
+            backend: zcash_pasta_accel::Backend::Cuda,
+            min_msm_size: 1,
+        },
+        || {
+            assert_eq!(
+                best_multiexp(&coeffs, &bases),
+                cpu_best_multiexp(&coeffs, &bases)
+            );
+        },
+    );
+
+    let stats = zcash_pasta_accel::take_dispatch_stats();
+    assert_eq!(stats.msm_candidates, 1);
+    assert_eq!(stats.msm_candidate_points, coeffs.len() as u64);
+    assert_eq!(stats.msm_successes, 0);
+    assert_eq!(stats.msm_fallbacks, 1);
+}
+
+#[cfg(feature = "pasta-accel")]
+#[test]
+fn test_pasta_accel_best_fft_matches_cpu() {
+    let rng = OsRng;
+    let log_n = 4;
+
+    let mut omega = Fp::ROOT_OF_UNITY;
+    for _ in 0..(Fp::S - log_n) {
+        omega = omega.square();
+    }
+
+    let mut best = (0..(1 << log_n))
+        .map(|_| Fp::random(rng))
+        .collect::<Vec<_>>();
+    let mut cpu = best.clone();
+
+    best_fft(&mut best, omega, log_n);
+    cpu_best_fft(&mut cpu, omega, log_n);
+
+    assert_eq!(best, cpu);
 }
 
 #[test]
